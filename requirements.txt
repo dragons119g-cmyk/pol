@@ -1,0 +1,4 @@
+PyQt5>=5.15
+matplotlib>=3.7
+i2cpy>=0.1.1
+pyserial>=3.5

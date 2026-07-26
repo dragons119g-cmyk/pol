@@ -18,7 +18,7 @@
     CFG,<port>,<gpio>,<IN|OUT>
     SEQ_BEGIN,<count>
     SEQ,<t_ms>,<port>,<0|1>
-    SEQ,<t_ms>,<port>,I2C_W,<addr_hex>,<reg_hex>,<data_hex>
+    SEQ,<t_ms>,<port>,I2C_W,<addr_hex>,<b1_hex>,<b2_hex>,...  (가변 길이 payload)
     SEQ_END
     RUN,<0|1>          (인자 1이면 반복 실행)
     STOP
@@ -32,9 +32,12 @@
     핀 지정에 사용된다.
 */
 #include <Wire.h>
+#include <string.h>
 
 #define MAX_PORTS       8
 #define MAX_EVENTS      32
+#define MAX_I2C_BYTES   24       // I2C_W 이벤트 1건의 최대 payload 바이트 수 (addr 제외)
+#define MAX_SEQ_PARTS   30       // SEQ,t,port,I2C_W,addr,b1..bN 파싱용 최대 콤마 필드 수
 #define SERIAL_BAUD     115200   // 디버그 로그 전용(선택), PC 제어 채널 아님
 
 #define I2C_SLAVE_ADDR  0x42     // PC(CH341) <-> ESP32 커맨드 채널 슬레이브 주소
@@ -55,8 +58,8 @@ struct Event {
   char action;      // 'G' = GPIO set, 'I' = I2C write
   uint8_t gpioVal;
   uint8_t i2cAddr;
-  uint8_t i2cReg;
-  uint8_t i2cData;
+  uint8_t i2cBytes[MAX_I2C_BYTES];
+  uint8_t i2cLen;
 };
 
 PortDef ports[MAX_PORTS];
@@ -198,8 +201,8 @@ int splitCSV(const String &line, String out[], int maxN) {
 }
 
 void handleLine(const String &line) {
-  String parts[8];
-  int n = splitCSV(line, parts, 8);
+  String parts[MAX_SEQ_PARTS];
+  int n = splitCSV(line, parts, MAX_SEQ_PARTS);
   if (n == 0) return;
   String cmd = parts[0];
 
@@ -270,20 +273,22 @@ void handleSeq(String parts[], int n) {
   uint32_t t_ms = (uint32_t) parts[1].toInt();
   String port = parts[2];
 
-  if (n >= 7 && parts[3] == "I2C_W") {
+  if (n >= 5 && parts[3] == "I2C_W") {
     uint8_t addr = (uint8_t) strtol(parts[4].c_str(), nullptr, 16);
-    uint8_t reg  = (uint8_t) strtol(parts[5].c_str(), nullptr, 16);
-    uint8_t data = (uint8_t) strtol(parts[6].c_str(), nullptr, 16);
-    addEvent(t_ms, port, 'I', 0, addr, reg, data);
+    uint8_t buf[MAX_I2C_BYTES];
+    uint8_t len = 0;
+    for (int i = 5; i < n && len < MAX_I2C_BYTES; i++) {
+      buf[len++] = (uint8_t) strtol(parts[i].c_str(), nullptr, 16);
+    }
+    addEventI2C(t_ms, port, addr, buf, len);
   } else {
     uint8_t val = (uint8_t) parts[3].toInt();
-    addEvent(t_ms, port, 'G', val, 0, 0, 0);
+    addEventGpio(t_ms, port, val);
   }
   sendLine("ACK,SEQ," + String(eventCount));
 }
 
-void addEvent(uint32_t t_ms, const String &port, char action,
-              uint8_t gpioVal, uint8_t addr, uint8_t reg, uint8_t data) {
+void addEventGpio(uint32_t t_ms, const String &port, uint8_t gpioVal) {
   if (eventCount >= MAX_EVENTS) {
     sendLine("ERR,event_overflow");
     return;
@@ -291,11 +296,27 @@ void addEvent(uint32_t t_ms, const String &port, char action,
   Event &e = events[eventCount];
   e.t_ms = t_ms;
   port.toCharArray(e.port, sizeof(e.port));
-  e.action = action;
+  e.action = 'G';
   e.gpioVal = gpioVal;
+  e.i2cAddr = 0;
+  e.i2cLen = 0;
+  eventCount++;
+}
+
+void addEventI2C(uint32_t t_ms, const String &port, uint8_t addr,
+                 const uint8_t *bytes, uint8_t len) {
+  if (eventCount >= MAX_EVENTS) {
+    sendLine("ERR,event_overflow");
+    return;
+  }
+  Event &e = events[eventCount];
+  e.t_ms = t_ms;
+  port.toCharArray(e.port, sizeof(e.port));
+  e.action = 'I';
+  e.gpioVal = 0;
   e.i2cAddr = addr;
-  e.i2cReg = reg;
-  e.i2cData = data;
+  e.i2cLen = len;
+  memcpy(e.i2cBytes, bytes, len);
   eventCount++;
 }
 
@@ -355,15 +376,19 @@ void executeEvent(const Event &e, uint32_t now) {
     bool ok = false;
     if (i2cReady) {
       Wire1.beginTransmission(e.i2cAddr);
-      Wire1.write(e.i2cReg);
-      Wire1.write(e.i2cData);
+      for (uint8_t i = 0; i < e.i2cLen; i++) Wire1.write(e.i2cBytes[i]);
       uint8_t err = Wire1.endTransmission();
       ok = (err == 0);
     }
     String status = ok ? "ACK" : (i2cReady ? "NACK" : "NO_I2C");
+    String bytesStr;
+    for (uint8_t i = 0; i < e.i2cLen; i++) {
+      if (e.i2cBytes[i] < 0x10) bytesStr += "0";
+      bytesStr += String(e.i2cBytes[i], HEX);
+      if (i + 1 < e.i2cLen) bytesStr += " ";
+    }
     sendLine("EVT," + String(now) + ",I2C,addr=0x" + String(e.i2cAddr, HEX) +
-             " reg=0x" + String(e.i2cReg, HEX) + " data=0x" + String(e.i2cData, HEX) +
-             " " + status);
+             " bytes=" + bytesStr + " " + status);
   }
 }
 

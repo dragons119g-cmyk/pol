@@ -26,9 +26,10 @@ from typing import List, Optional, Tuple
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QComboBox,
-    QHBoxLayout, QVBoxLayout, QGridLayout, QGroupBox, QTableWidget,
+    QHBoxLayout, QVBoxLayout, QGroupBox, QTableWidget,
     QTableWidgetItem, QHeaderView, QCheckBox, QProgressBar, QPlainTextEdit,
-    QSplitter, QLineEdit, QMessageBox, QAbstractItemView,
+    QSplitter, QLineEdit, QMessageBox, QAbstractItemView, QSizePolicy,
+    QDialog,
 )
 
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
@@ -99,7 +100,7 @@ class SeqEvent:
     t_ms: int
     port: str
     action: str  # "GPIO" or "I2C_WRITE"
-    value: object  # int for GPIO, (addr,reg,data) tuple for I2C_WRITE
+    value: object  # int for GPIO, (addr, b1, b2, ...) tuple for I2C_WRITE
     desc: str = ""
     duration_ms: int = 0  # I2C_WRITE 이벤트를 다이어그램에 블록으로 그릴 때의 폭
 
@@ -108,13 +109,52 @@ def find_param(params: List[TimingParam], name: str) -> TimingParam:
     return next(p for p in params if p.name == name)
 
 
-EC_END_BLOCK_MS = 15  # EC CMD(End) 트랜잭션의 다이어그램 표시 폭 (스펙값 아님, 시각화용 고정치)
+EC_END_BLOCK_MS = 15  # 다이어그램 표시 폭 (스펙값 아님, 시각화용 고정치) - EC CMD(End) 및 추가 CMD에 사용
 
 
-def generate_sequence(params: List[TimingParam], ec_addr: int, ec_reg: int, ec_data: int,
-                       ec_end_reg: int, ec_end_data: int) -> List[SeqEvent]:
+@dataclass
+class EcCommand:
+    """POL_Command_Reference.pdf(Dell eSOL / HP Instant-On-Logo / ASUS OLED APOL) 기준
+    I2C 트랜잭션 1건. bytes_hex의 첫 바이트가 7bit 슬레이브 주소, 나머지가 payload이다."""
+    trigger: str  # "start" (Ta 경과 시점) 또는 "end" (Tg 경과 시점)
+    label: str
+    bytes_hex: str  # 공백/콤마 구분 hex, 예: "C4 F8 00 00 00"
+
+
+# POL_Command_Reference.pdf 예시 커맨드 그대로 (모드별 프리셋)
+EC_PRESETS: List[EcCommand] = [
+    EcCommand("start", "DELL eSOL - Dell 로고 (Mode00 Idx00)", "C4 F8 00 00 00"),
+    EcCommand("end", "DELL eSOL - SOL 비활성화 (Stop Image)", "C4 F8 00 FE"),
+    EcCommand("start", "HP Instant-On-Logo - Handshake (IOL Enable)", "C4 FF 80 50 82 01 C3"),
+    EcCommand("end", "HP Instant-On-Logo - Stop", "C4 FF 80 50 81"),
+    EcCommand("start", "ASUS OLED APOL - 로고 표시 (idx 01)", "C4 FF 80 54 02 01"),
+    EcCommand("end", "ASUS OLED APOL - 로고 Off", "C4 FF 80 54 88"),
+]
+
+
+def default_ec_commands() -> List[EcCommand]:
+    return [
+        EcCommand("start", "DELL eSOL - Dell 로고 (Mode00 Idx00)", "C4 F8 00 00 00"),
+        EcCommand("end", "DELL eSOL - SOL 비활성화 (Stop Image)", "C4 F8 00 FE"),
+    ]
+
+
+def parse_bytes_hex(text: str) -> List[int]:
+    tokens = text.replace(",", " ").split()
+    return [int(tok, 16) & 0xFF for tok in tokens]
+
+
+def bus_byte_to_addr7(bus_byte: int) -> int:
+    """POL_Command_Reference.pdf의 "S C4 ..." 같은 예시는 R/W 비트까지 포함된
+    8bit 버스 바이트다. Wire.beginTransmission()/i2cpy.writeto()는 7bit 주소를
+    받으므로 여기서 우측으로 1비트 시프트해 변환한다 (0xC4 -> 0x62)."""
+    return (bus_byte >> 1) & 0x7F
+
+
+def generate_sequence(params: List[TimingParam], ec_commands: List[EcCommand]) -> List[SeqEvent]:
     """Boot Logo -> 정상 영상 -> Power-off 시나리오에 따라 t=0(LCD VCC on) 기준 절대시각
-    이벤트를 만든다 (구성도/타이밍도 근거)."""
+    이벤트를 만든다 (구성도/타이밍도 근거). EC CMD는 trigger("start"/"end")별로 여러 건을
+    등록할 수 있으며, 같은 trigger의 커맨드는 순서대로 이어서(back-to-back) 전송된다."""
     ta1 = find_param(params, "Ta1").value_ms
     ta2 = find_param(params, "Ta2").value_ms
     ta = find_param(params, "Ta").value_ms
@@ -135,10 +175,21 @@ def generate_sequence(params: List[TimingParam], ec_addr: int, ec_reg: int, ec_d
 
     t += ta
     i2c_start = t
-    events.append(SeqEvent(
-        i2c_start, "I2C", "I2C_WRITE", (ec_addr, ec_reg, ec_data),
-        f"Ta 경과 - EC CMD(Logo) 시작, Tb={tb}ms 동안 수행", duration_ms=tb
-    ))
+
+    def emit_chain(cmds: List[EcCommand], t_start: int, first_duration: int, desc_prefix: str):
+        t_cursor = t_start
+        for i, cmd in enumerate(cmds):
+            data = parse_bytes_hex(cmd.bytes_hex)
+            if not data:
+                continue
+            dur = first_duration if i == 0 else EC_END_BLOCK_MS
+            desc = (f"{desc_prefix} - {cmd.label} 시작, {dur}ms 동안 수행" if i == 0
+                    else f"{cmd.label}")
+            events.append(SeqEvent(t_cursor, "I2C", "I2C_WRITE", tuple(data), desc, duration_ms=dur))
+            t_cursor += dur
+
+    start_cmds = [c for c in ec_commands if c.trigger == "start"]
+    emit_chain(start_cmds, i2c_start, tb, "Ta 경과")
 
     events.append(SeqEvent(td1, "BL_EN", "GPIO", 1, "Td1 경과 - Backlight On"))
 
@@ -149,10 +200,8 @@ def generate_sequence(params: List[TimingParam], ec_addr: int, ec_reg: int, ec_d
     ))
 
     t_ec_end = t_video_start + tg
-    events.append(SeqEvent(
-        t_ec_end, "I2C", "I2C_WRITE", (ec_addr, ec_end_reg, ec_end_data),
-        "Tg 경과 - EC CMD(End) 전송 (로고 표시 종료 지시)", duration_ms=EC_END_BLOCK_MS
-    ))
+    end_cmds = [c for c in ec_commands if c.trigger == "end"]
+    emit_chain(end_cmds, t_ec_end, EC_END_BLOCK_MS, "Tg 경과")
 
     t_off = t_ec_end + tf
     events.append(SeqEvent(t_off, "BL_EN", "GPIO", 0, "Tf 경과 - Backlight Off"))
@@ -190,8 +239,10 @@ class MultiChannelDiagram(FigureCanvas):
     COLOR_ORANGE = "#f2b134"
 
     def __init__(self):
-        self.fig = Figure(figsize=(7.5, 5.6), tight_layout=True)
+        self.fig = Figure(figsize=(9.0, 6.4), constrained_layout=True)
         super().__init__(self.fig)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumSize(560, 380)
         self.ax = self.fig.add_subplot(111)
         self.plot(events=[], params=[], cursor_ms=None)
 
@@ -263,7 +314,8 @@ class MultiChannelDiagram(FigureCanvas):
         tf = find_param(params, "Tf").value_ms
 
         t_video_start = td1 + te
-        t_ec_end = i2c_blocks[1][0] if len(i2c_blocks) > 1 else t_video_start + tg
+        end_block = next((b for b in i2c_blocks if b[0] >= t_video_start), None)
+        t_ec_end = end_block[0] if end_block else t_video_start + tg
         t_off = t_ec_end + tf
 
         G, GR, OR = self.COLOR_GRAY, self.COLOR_GREEN, self.COLOR_ORANGE
@@ -314,7 +366,8 @@ class MultiChannelDiagram(FigureCanvas):
             self._span(x0, x0 + w, top_y, label)
 
         t_video_start = td1 + te
-        t_ec_end = i2c_blocks[1][0] if len(i2c_blocks) > 1 else t_video_start + tg
+        end_block = next((b for b in i2c_blocks if b[0] >= t_video_start), None)
+        t_ec_end = end_block[0] if end_block else t_video_start + tg
         chain_bottom = [(0, td1, "Td1"), (td1, te, "Te"),
                          (t_video_start, tg, "Tg"),
                          (t_ec_end, tf, "Tf"),
@@ -322,8 +375,8 @@ class MultiChannelDiagram(FigureCanvas):
         for x0, w, label in chain_bottom:
             self._span(x0, x0 + w, bottom_y, label)
 
-        if len(i2c_blocks) > 1:
-            ec_end_t0, ec_end_w = i2c_blocks[1]
+        if end_block is not None:
+            ec_end_t0, ec_end_w = end_block
             self.ax.text(ec_end_t0 + ec_end_w / 2, self._lane_bottom("I2C") + self.LANE_H + 0.08,
                          "EC End", ha="center", va="bottom", fontsize=7, color="#c0392b")
 
@@ -336,6 +389,56 @@ class MultiChannelDiagram(FigureCanvas):
         )
         self.ax.text((x0 + x1) / 2, y - 0.12, label, ha="center", va="top",
                      fontsize=7.5, color="#2c3e50")
+
+
+# ---------------------------------------------------------------------------
+# 행을 마우스 드래그로 재정렬할 수 있는 QTableWidget
+# ---------------------------------------------------------------------------
+
+class ReorderableTableWidget(QTableWidget):
+    """QTableWidget의 기본 InternalMove 드래그는 셀 데이터를 안정적으로 옮기지
+    못하고(빈 행이 생기는 등) 값이 유실될 수 있어, 드롭 시 원본 행의 텍스트/데이터를
+    직접 스냅샷 떠서 재구성한다."""
+
+    def dropEvent(self, event):
+        if event.source() is not self:
+            event.ignore()
+            return
+
+        src_row = self.currentRow()
+        target_index = self.indexAt(event.pos())
+        dst_row = target_index.row() if target_index.isValid() else self.rowCount() - 1
+        if src_row < 0 or dst_row < 0 or src_row == dst_row:
+            event.ignore()
+            return
+
+        if self.visualRect(target_index).center().y() < event.pos().y():
+            dst_row += 1
+
+        snapshot = []
+        for col in range(self.columnCount()):
+            item = self.item(src_row, col)
+            snapshot.append((item.text() if item else "",
+                              item.data(Qt.UserRole) if item else None,
+                              item.flags() if item else Qt.ItemIsEnabled | Qt.ItemIsSelectable))
+
+        self.removeRow(src_row)
+        if dst_row > src_row:
+            dst_row -= 1
+        self.insertRow(dst_row)
+        for col, (text, user_data, flags) in enumerate(snapshot):
+            new_item = QTableWidgetItem(text)
+            new_item.setFlags(flags)
+            new_item.setData(Qt.UserRole, user_data)
+            self.setItem(dst_row, col, new_item)
+
+        self.selectRow(dst_row)
+        # 우리가 이미 행을 직접 옮겼으므로, Qt가 InternalMove 드래그 종료 후
+        # "원본 선택 행"을 한 번 더 지우는 기본 동작(clearOrRemove)이 실행되지
+        # 않도록 액션을 MoveAction이 아닌 값으로 남겨 둔다 - 그렇지 않으면
+        # 방금 채운 대상 행이 다시 삭제되어 값이 사라진다.
+        event.setDropAction(Qt.CopyAction)
+        event.accept()
 
 
 # ---------------------------------------------------------------------------
@@ -354,6 +457,7 @@ class MainWindow(QMainWindow):
         self.events: List[SeqEvent] = []
         self.total_ms = 0
         self.loop_enabled = False
+        self._param_dialog: Optional[QDialog] = None
 
         self.poll_timer = QTimer(self)
         self.poll_timer.setInterval(30)
@@ -374,7 +478,9 @@ class MainWindow(QMainWindow):
         top_split.addWidget(self._build_port_panel())
         top_split.addWidget(self._build_diagram_panel())
         top_split.setSizes([420, 780])
-        root.addWidget(top_split, 1)
+        top_split.setStretchFactor(0, 0)
+        top_split.setStretchFactor(1, 1)
+        root.addWidget(top_split, 2)
 
         bottom_split = QSplitter(Qt.Horizontal)
         bottom_split.addWidget(self._build_param_panel())
@@ -409,6 +515,15 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.status_label)
 
         layout.addStretch(1)
+
+        direct_send_btn = QPushButton("EC CMD 직접 I2C 전송(테스트)")
+        direct_send_btn.setToolTip(
+            "ESP32 펌웨어/타이밍 시퀀스를 거치지 않고, 연결된 CH341로 EC CMD 리스트의\n"
+            "각 커맨드를 그 자리에서 바로 I2C write한다 (CH341-EC 직결 벤치 테스트용)."
+        )
+        direct_send_btn.clicked.connect(self._on_direct_ec_send_clicked)
+        layout.addWidget(direct_send_btn)
+
         return box
 
     def _build_port_panel(self) -> QGroupBox:
@@ -418,6 +533,7 @@ class MainWindow(QMainWindow):
         self.port_table = QTableWidget(len(self.ports), 3)
         self.port_table.setHorizontalHeaderLabels(["포트", "방향", "GPIO"])
         self.port_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self._compact_table(self.port_table)
         for row, p in enumerate(self.ports):
             name_item = QTableWidgetItem(p.name)
             name_item.setFlags(name_item.flags() & ~Qt.ItemIsEditable)
@@ -441,9 +557,41 @@ class MainWindow(QMainWindow):
         box = QGroupBox("타이밍 파라미터")
         layout = QVBoxLayout(box)
 
+        info = QLabel("Ta1/Ta2/Ta/Tb/Tc/Td1/Te/Tg/Tf/T12 및 EC CMD 설정")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        open_btn = QPushButton("타이밍 파라미터 편집...")
+        open_btn.clicked.connect(self._open_param_dialog)
+        layout.addWidget(open_btn)
+        layout.addStretch(1)
+
+        # 파라미터 표/EC CMD 입력 위젯은 팝업(_open_param_dialog)에서 구성한다.
         self.param_table = QTableWidget(len(self.params), 4)
         self.param_table.setHorizontalHeaderLabels(["파라미터", "Min(ms)", "Max(ms)", "설정(ms)"])
         self.param_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self._compact_table(self.param_table)
+        self._fill_param_table()
+
+        self.ec_table = ReorderableTableWidget(0, 3)
+        self.ec_table.setHorizontalHeaderLabels(["트리거(더블클릭으로 전환)", "라벨", "Bytes(hex, 공백/콤마 구분)"])
+        self.ec_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self._compact_table(self.ec_table)
+        # 행을 마우스로 끌어서 순서(같은 트리거 내 전송 순서)를 바꿀 수 있게 한다.
+        self.ec_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.ec_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.ec_table.setDragEnabled(True)
+        self.ec_table.setAcceptDrops(True)
+        self.ec_table.setDropIndicatorShown(True)
+        self.ec_table.setDragDropMode(QAbstractItemView.InternalMove)
+        self.ec_table.setDragDropOverwriteMode(False)
+        self.ec_table.itemDoubleClicked.connect(self._on_ec_item_double_clicked)
+        self._fill_ec_table(default_ec_commands())
+
+        return box
+
+    def _fill_param_table(self):
+        self.param_table.setRowCount(len(self.params))
         for row, p in enumerate(self.params):
             name_item = QTableWidgetItem(p.name)
             name_item.setFlags(name_item.flags() & ~Qt.ItemIsEditable)
@@ -459,33 +607,118 @@ class MainWindow(QMainWindow):
             self.param_table.setItem(row, 1, min_item)
             self.param_table.setItem(row, 2, max_item)
             self.param_table.setItem(row, 3, val_item)
-        self.param_table.itemChanged.connect(self._on_param_item_changed)
+
+    # ---------------- EC CMD (멀티, Start/End 트리거) ----------------
+    def _fill_ec_table(self, commands: List[EcCommand]):
+        self.ec_table.setRowCount(0)
+        for cmd in commands:
+            self._add_ec_row(cmd)
+
+    _TRIGGER_TEXT = {"start": "Start (Ta 경과)", "end": "End (Tg 경과)"}
+
+    def _add_ec_row(self, cmd: EcCommand):
+        row = self.ec_table.rowCount()
+        self.ec_table.insertRow(row)
+        trig_item = QTableWidgetItem(self._TRIGGER_TEXT[cmd.trigger])
+        trig_item.setFlags(trig_item.flags() & ~Qt.ItemIsEditable)
+        trig_item.setData(Qt.UserRole, cmd.trigger)
+        self.ec_table.setItem(row, 0, trig_item)
+        self.ec_table.setItem(row, 1, QTableWidgetItem(cmd.label))
+        self.ec_table.setItem(row, 2, QTableWidgetItem(cmd.bytes_hex))
+
+    def _on_ec_item_double_clicked(self, item: QTableWidgetItem):
+        if item.column() != 0:
+            return
+        trigger = "end" if item.data(Qt.UserRole) == "start" else "start"
+        item.setData(Qt.UserRole, trigger)
+        item.setText(self._TRIGGER_TEXT[trigger])
+
+    def _read_ec_commands_from_table(self) -> List[EcCommand]:
+        commands = []
+        for row in range(self.ec_table.rowCount()):
+            trig_item = self.ec_table.item(row, 0)
+            label_item = self.ec_table.item(row, 1)
+            bytes_item = self.ec_table.item(row, 2)
+            trigger = trig_item.data(Qt.UserRole) if trig_item else "start"
+            label = label_item.text().strip() if label_item else ""
+            bytes_hex = bytes_item.text().strip() if bytes_item else ""
+            if bytes_hex:
+                commands.append(EcCommand(trigger, label, bytes_hex))
+        return commands
+
+    def _on_ec_add_row_clicked(self):
+        self._add_ec_row(EcCommand("start", "", ""))
+
+    def _on_ec_remove_row_clicked(self):
+        rows = sorted({idx.row() for idx in self.ec_table.selectedIndexes()}, reverse=True)
+        for row in rows:
+            self.ec_table.removeRow(row)
+
+    def _on_ec_preset_add_clicked(self, preset_combo: QComboBox):
+        preset = EC_PRESETS[preset_combo.currentIndex()]
+        self._add_ec_row(EcCommand(preset.trigger, preset.label, preset.bytes_hex))
+
+    def _build_param_dialog(self) -> QDialog:
+        """팝업(QDialog)은 한 번만 만들어 재사용한다. 열 때마다 새로 만들면
+        이전 QDialog가 사라지면서 그 안에 재부모(reparent)된 param_table/ec_table도
+        함께 파괴되어(C++ 부모-자식 소멸 규칙) 재오픈 시 크래시가 났었다."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("타이밍 파라미터")
+        layout = QVBoxLayout(dlg)
+
         layout.addWidget(self.param_table)
 
-        ec_row = QGridLayout()
-        ec_row.addWidget(QLabel("EC CMD(Logo) I2C  Addr(hex)"), 0, 0)
-        self.ec_addr_edit = QLineEdit("50")
-        ec_row.addWidget(self.ec_addr_edit, 0, 1)
-        ec_row.addWidget(QLabel("Reg(hex)"), 0, 2)
-        self.ec_reg_edit = QLineEdit("00")
-        ec_row.addWidget(self.ec_reg_edit, 0, 3)
-        ec_row.addWidget(QLabel("Data(hex)"), 0, 4)
-        self.ec_data_edit = QLineEdit("01")
-        ec_row.addWidget(self.ec_data_edit, 0, 5)
+        layout.addWidget(QLabel("EC CMD (POL_Command_Reference 기준, Start/End별로 여러 건 가능)"))
+        layout.addWidget(self.ec_table)
 
-        ec_row.addWidget(QLabel("EC CMD(End) I2C  Addr = 위와 동일, Reg(hex)"), 1, 0)
-        self.ec_end_reg_edit = QLineEdit("00")
-        ec_row.addWidget(self.ec_end_reg_edit, 1, 3)
-        ec_row.addWidget(QLabel("Data(hex)"), 1, 4)
-        self.ec_end_data_edit = QLineEdit("00")
-        ec_row.addWidget(self.ec_end_data_edit, 1, 5)
-        layout.addLayout(ec_row)
+        ec_btn_row = QHBoxLayout()
+        preset_combo = QComboBox()
+        preset_combo.addItems([p.label for p in EC_PRESETS])
+        ec_btn_row.addWidget(preset_combo, 1)
+        preset_add_btn = QPushButton("프리셋 추가")
+        preset_add_btn.clicked.connect(lambda: self._on_ec_preset_add_clicked(preset_combo))
+        ec_btn_row.addWidget(preset_add_btn)
+        add_row_btn = QPushButton("+ 빈 행 추가")
+        add_row_btn.clicked.connect(self._on_ec_add_row_clicked)
+        ec_btn_row.addWidget(add_row_btn)
+        remove_row_btn = QPushButton("- 선택 행 삭제")
+        remove_row_btn.clicked.connect(self._on_ec_remove_row_clicked)
+        ec_btn_row.addWidget(remove_row_btn)
+        layout.addLayout(ec_btn_row)
 
-        gen_btn = QPushButton("시퀀스 생성 (파라미터 -> 이벤트)")
-        gen_btn.clicked.connect(lambda: self._refresh_sequence(rebuild_diagram_only=False))
-        layout.addWidget(gen_btn)
+        btn_row = QHBoxLayout()
+        apply_btn = QPushButton("적용")
+        apply_btn.clicked.connect(lambda: self._refresh_sequence(rebuild_diagram_only=False))
+        btn_row.addWidget(apply_btn)
+        close_btn = QPushButton("닫기")
+        close_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
 
-        return box
+        # 파라미터/EC CMD 표가 스크롤 없이 한 번에 다 보이도록 표 높이에 맞춰 다이얼로그 크기를 정한다.
+        row_h = self.param_table.verticalHeader().defaultSectionSize()
+        header_h = self.param_table.horizontalHeader().height()
+        param_h = header_h + row_h * self.param_table.rowCount() + 4
+        ec_h = header_h + row_h * max(self.ec_table.rowCount(), 4) + 4
+        self.param_table.setMinimumHeight(param_h)
+        self.ec_table.setMinimumHeight(ec_h)
+        dlg.resize(640, param_h + ec_h + 200)
+        return dlg
+
+    def _open_param_dialog(self):
+        if self._param_dialog is None:
+            self._param_dialog = self._build_param_dialog()
+
+        # 팝업이 떠 있는 동안(exec_()의 중첩 이벤트 루프)에도 poll_timer가 계속 돌면서
+        # I2C 하드웨어 read를 반복 호출하면 드라이버에 따라 크래시가 날 수 있어 잠시 멈춘다.
+        was_polling = self.poll_timer.isActive()
+        if was_polling:
+            self.poll_timer.stop()
+        try:
+            self._param_dialog.exec_()
+        finally:
+            if was_polling:
+                self.poll_timer.start()
 
     def _build_sequence_panel(self) -> QGroupBox:
         box = QGroupBox("이벤트 시퀀스 미리보기 (ESP32 전송용, 자동 생성)")
@@ -494,8 +727,21 @@ class MainWindow(QMainWindow):
         self.seq_table.setHorizontalHeaderLabels(["t (ms)", "포트", "값", "설명"])
         self.seq_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.seq_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._compact_table(self.seq_table)
         layout.addWidget(self.seq_table)
         return box
+
+    @staticmethod
+    def _compact_table(table: QTableWidget):
+        """줄간격을 촘촘히 해서 한 화면에 더 많은 행이 보이도록 한다."""
+        table.verticalHeader().setDefaultSectionSize(20)
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setFixedHeight(22)
+        table.setStyleSheet(
+            "QTableWidget { font-size: 9pt; }"
+            "QTableWidget::item { padding: 1px 4px; }"
+            "QHeaderView::section { padding: 2px 4px; font-size: 9pt; }"
+        )
 
     def _build_control_panel(self) -> QGroupBox:
         box = QGroupBox("실행 제어")
@@ -561,31 +807,12 @@ class MainWindow(QMainWindow):
             params.append(TimingParam(base.name, base.desc, base.min_ms, base.max_ms, val, base.drives_event))
         return params
 
-    def _read_ec_cmd(self) -> Tuple[int, int, int, int, int]:
-        def h(text, default):
-            try:
-                return int(text.strip(), 16)
-            except Exception:
-                return default
-        return (
-            h(self.ec_addr_edit.text(), 0x50),
-            h(self.ec_reg_edit.text(), 0x00),
-            h(self.ec_data_edit.text(), 0x01),
-            h(self.ec_end_reg_edit.text(), 0x00),
-            h(self.ec_end_data_edit.text(), 0x00),
-        )
-
     # ---------------- 시퀀스 생성/표시 ----------------
-    def _on_param_item_changed(self, item: QTableWidgetItem):
-        if item.column() != 3:  # "설정(ms)" 열만 반응
-            return
-        self._refresh_sequence(rebuild_diagram_only=True)
-
     def _refresh_sequence(self, rebuild_diagram_only: bool):
         self.ports = self._read_ports_from_table()
         self.params = self._read_params_from_table()
-        addr, reg, data, end_reg, end_data = self._read_ec_cmd()
-        self.events = generate_sequence(self.params, addr, reg, data, end_reg, end_data)
+        ec_commands = self._read_ec_commands_from_table()
+        self.events = generate_sequence(self.params, ec_commands)
         self.total_ms = max((e.t_ms for e in self.events), default=0)
 
         self.seq_table.setRowCount(0)
@@ -593,8 +820,7 @@ class MainWindow(QMainWindow):
             row = self.seq_table.rowCount()
             self.seq_table.insertRow(row)
             if e.action == "I2C_WRITE":
-                a, r, d = e.value
-                val_text = f"I2C_W 0x{a:02X}/0x{r:02X}/0x{d:02X}"
+                val_text = "I2C_W " + "/".join(f"0x{b:02X}" for b in e.value)
                 port_text = "I2C"
             else:
                 val_text = str(e.value)
@@ -636,7 +862,27 @@ class MainWindow(QMainWindow):
             self.status_label.setStyleSheet("color: #0f6e56; font-weight: 600;")
             self.connect_btn.setText("연결 해제")
             self.poll_timer.start()
-            self.link.send_line("PING")
+            ok_ping, info_ping = self.link.send_line("PING")
+            self._log_tx("PING", ok_ping, info_ping)
+
+    def _on_direct_ec_send_clicked(self):
+        if not self.link.connected:
+            QMessageBox.warning(self, "알림", "먼저 I2C에 연결하세요.")
+            return
+
+        ec_commands = self._read_ec_commands_from_table()
+        if not ec_commands:
+            QMessageBox.information(self, "알림", "EC CMD 리스트가 비어 있습니다 (타이밍 파라미터 편집에서 추가하세요).")
+            return
+
+        for cmd in ec_commands:
+            data = parse_bytes_hex(cmd.bytes_hex)
+            if not data:
+                continue
+            addr7, payload = bus_byte_to_addr7(data[0]), data[1:]
+            ok, msg = self.link.raw_write(addr7, payload)
+            tag = "OK" if ok else "FAIL"
+            self._log(f"[I2C 직접 전송][{tag}] {cmd.label or '(라벨 없음)'} - {msg}")
 
     # ---------------- 업로드 / 실행 ----------------
     def _on_upload_clicked(self):
@@ -647,32 +893,28 @@ class MainWindow(QMainWindow):
         self._refresh_sequence(rebuild_diagram_only=False)
 
         for p in self.ports:
-            line = self.link.cfg_port(p.name, p.gpio, p.direction)
-            self._log("[TX] " + line)
+            self._log_tx(*self.link.cfg_port(p.name, p.gpio, p.direction))
 
-        self._log("[TX] " + self.link.seq_begin(len(self.events)))
+        self._log_tx(*self.link.seq_begin(len(self.events)))
         for e in self.events:
             if e.action == "I2C_WRITE":
-                a, r, d = e.value
-                line = self.link.seq_i2c_write(e.t_ms, "I2C", a, r, d)
+                addr7, payload = bus_byte_to_addr7(e.value[0]), list(e.value[1:])
+                self._log_tx(*self.link.seq_i2c_write(e.t_ms, "I2C", addr7, payload))
             else:
-                line = self.link.seq_gpio(e.t_ms, e.port, int(e.value))
-            self._log("[TX] " + line)
-        self._log("[TX] " + self.link.seq_end())
+                self._log_tx(*self.link.seq_gpio(e.t_ms, e.port, int(e.value)))
+        self._log_tx(*self.link.seq_end())
 
     def _on_start_clicked(self):
         if not self.link.connected:
             QMessageBox.warning(self, "알림", "먼저 ESP32에 연결하세요.")
             return
-        line = self.link.run(self.loop_enabled)
-        self._log("[TX] " + line)
+        self._log_tx(*self.link.run(self.loop_enabled))
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.progress.setValue(0)
 
     def _on_stop_clicked(self):
-        line = self.link.stop()
-        self._log("[TX] " + line)
+        self._log_tx(*self.link.stop())
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
 
@@ -703,12 +945,18 @@ class MainWindow(QMainWindow):
     def _log(self, text: str):
         self.log_view.appendPlainText(text)
 
+    def _log_tx(self, line: str, ok: bool, info: str):
+        """실제 I2C write 성공/실패를 그대로 로그에 남긴다 - 이전에는 하드웨어
+        write가 실패해도 항상 "[TX] line"으로만 표시되어 실패를 알 수 없었다."""
+        tag = "OK" if ok else "FAIL"
+        self._log(f"[TX][{tag}] {line}" + ("" if ok else f"  <- {info}"))
+
 
 def main():
     import sys
     app = QApplication(sys.argv)
     win = MainWindow()
-    win.show()
+    win.showMaximized()
     sys.exit(app.exec_())
 
 

@@ -26,6 +26,8 @@ except Exception:
     _HAS_I2CPY = False
 
 
+
+
 # CH341 CH341SetStream 모드에 대응하는 실제 클럭 주파수
 SPEED_OPTIONS = [
     ("20 kHz (저속)", 20000),

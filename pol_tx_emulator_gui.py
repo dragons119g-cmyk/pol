@@ -21,15 +21,15 @@ PPT("eSOL(Gen3) H/W Requirement" / "Timing Sequence Requirement")를 근거로:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QComboBox,
-    QHBoxLayout, QVBoxLayout, QGroupBox, QTableWidget,
+    QHBoxLayout, QVBoxLayout, QGridLayout, QGroupBox, QTableWidget,
     QTableWidgetItem, QHeaderView, QCheckBox, QProgressBar, QPlainTextEdit,
     QSplitter, QLineEdit, QMessageBox, QAbstractItemView, QSizePolicy,
-    QDialog,
+    QTabWidget,
 )
 
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
@@ -142,6 +142,172 @@ def default_ec_commands() -> List[EcCommand]:
 def parse_bytes_hex(text: str) -> List[int]:
     tokens = text.replace(",", " ").split()
     return [int(tok, 16) & 0xFF for tok in tokens]
+
+
+# ---------------------------------------------------------------------------
+# EC CMD 빌더 - KEN_POL_CMD_.xlsx ("빌더"/"Data" 시트)의 제조사/모드/파라미터
+# 정의와 HEX 조립 수식을 그대로 옮긴 것. 시트의 Z/AA열 수식과 1:1로 대응한다.
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ModeParamSpec:
+    label: str
+    hint: str
+
+
+@dataclass
+class ModeSpec:
+    code: int
+    vendor: str
+    mode_name: str
+    i2c_info: str
+    description: str
+    params: List[ModeParamSpec]
+    builder: Optional[Callable[[List[str]], List[int]]]  # None = 읽기 전용(입력/추가 불가)
+
+    @property
+    def readonly(self) -> bool:
+        return self.builder is None
+
+
+def _split16(v: int) -> Tuple[int, int]:
+    v &= 0xFFFF
+    return (v >> 8) & 0xFF, v & 0xFF
+
+
+def _hexdigit_glyph(ch: str) -> int:
+    """DELL Mode02 에러 코드 1글자(0-9/A-F) -> PPT 스펙 hex-glyph 테이블 값(0x0B~0x1A)."""
+    return 0x0B + int(ch, 16)
+
+
+def _ascii_hex_bytes(text: str) -> List[int]:
+    return [ord(c) & 0xFF for c in text]
+
+
+def _build_dell_mode03(p: List[str]) -> List[int]:
+    fmt = int(p[0])
+    font = int(p[1])
+    outmode = int(p[2])
+    scale = int(p[3])
+    length = int(p[4])
+    x = int(p[5])
+    y = int(p[6])
+    inf = (font & 0xFF) + (outmode * 4) + (fmt * 8) + (scale * 32)
+    xh, xl = _split16(x)
+    yh, yl = _split16(y)
+    tail = _ascii_hex_bytes(p[7]) if fmt == 0 else parse_bytes_hex(p[7])
+    return [0xC4, 0xF8, 0x00, 0x03, length & 0xFF, inf & 0xFF, xh, xl, yh, yl] + tail
+
+
+MODE_SPECS: List[ModeSpec] = [
+    ModeSpec(11, "DELL", "Mode 00 - 로고만 표시", "Slave 0xC4 · Reg 0xF8 0x00",
+             "Dell 로고, Sign of Life, 블랭크 화면 중 하나를 표시합니다.",
+             [ModeParamSpec("Index (표시 이미지)", "00=Dell 로고 / 01=Sign of Life / FF=화면 지움 (2자리 HEX)")],
+             lambda p: [0xC4, 0xF8, 0x00, 0x00, int(p[0], 16)]),
+
+    ModeSpec(12, "DELL", "Mode 01 - 부팅 메시지", "Slave 0xC4 · Reg 0xF8 0x00",
+             "기본 화면(Mode00) 위에 부팅 메시지를 겹쳐 표시합니다.",
+             [ModeParamSpec("Mode00-Index (기본화면)", "00, 01, 02 중 입력"),
+              ModeParamSpec("Index (메시지 번호)", "00=부팅 지연 메시지 / 01~07=예약 / FF=화면 지움")],
+             lambda p: [0xC4, 0xF8, 0x00, 0x00, int(p[0], 16), 0x01, int(p[1], 16)]),
+
+    ModeSpec(13, "DELL", "Mode 02 - 시스템 에러 코드", "Slave 0xC4 · Reg 0xF8 0x00",
+             "기본 화면 위에 2자리 16진수 에러 코드를 표시합니다.",
+             [ModeParamSpec("Mode00-Index (기본화면)", "00, 01, 02 중 입력"),
+              ModeParamSpec("에러 코드 1번째 자리", "0-9 또는 A-F 중 1글자"),
+              ModeParamSpec("에러 코드 2번째 자리", "0-9 또는 A-F 중 1글자")],
+             lambda p: [0xC4, 0xF8, 0x00, 0x00, int(p[0], 16), 0x02, 0x00,
+                        _hexdigit_glyph(p[1]), _hexdigit_glyph(p[2])]),
+
+    ModeSpec(14, "DELL", "Mode 03 - 텍스트/패턴 프린트", "Slave 0xC4 · Reg 0xF8 0x00",
+             "지정 좌표에 텍스트 또는 패턴을 출력합니다.",
+             [ModeParamSpec("출력 형식", "0=텍스트 / 1=패턴"),
+              ModeParamSpec("폰트 선택", "0-3 (기본 0, 텍스트 전용)"),
+              ModeParamSpec("출력 모드", "0=Print / 1=Clean"),
+              ModeParamSpec("패턴 배율", "0=x1 / 1=x2 / 2=x3 / 3=x4 (패턴 전용)"),
+              ModeParamSpec("Len (길이)", "문자 수 또는 패턴 코드 개수, 십진수 (최대 255)"),
+              ModeParamSpec("X 좌표", "0~4095, 픽셀 단위 (십진수)"),
+              ModeParamSpec("Y 좌표", "0~4095, 라인 단위 (십진수)"),
+              ModeParamSpec("텍스트 또는 패턴 코드",
+                            "텍스트 모드: 문자 그대로 입력 (예: DELL CORP) / "
+                            "패턴 모드: HEX 바이트 직접 입력 (예: 9E 0A)")],
+             _build_dell_mode03),
+
+    ModeSpec(15, "DELL", "Mode 04 - 로고/QR 표시", "Slave 0xC4 · Reg 0xF8 0x00",
+             "지정 좌표에 로고 또는 QR코드를 표시합니다.",
+             [ModeParamSpec("로고 Index", "00=Dell / 01=QR코드 / 04=AW 로고 (2자리 HEX)"),
+              ModeParamSpec("배율 (Z)", "00=x1 / 01=x2 / 02=x3 / 03=x4 (QR 전용)"),
+              ModeParamSpec("X 좌표", "픽셀 단위, 십진수"),
+              ModeParamSpec("Y 좌표", "라인 단위, 십진수")],
+             lambda p: [0xC4, 0xF8, 0x00, 0x04, int(p[0], 16), int(p[1], 16),
+                        *_split16(int(p[2])), *_split16(int(p[3]))]),
+
+    ModeSpec(16, "DELL", "Mode 05 - 애니메이션(밝기 전환)", "Slave 0xC4 · Reg 0xF8 0x00",
+             "밝기 페이드 인/아웃 애니메이션을 설정합니다.",
+             [ModeParamSpec("SCM (Single Cycle Mode)", "00=반복 / 01=1회, HEX(00-FF)"),
+              ModeParamSpec("FCT (Fade Cycle Time)", "HEX(00-FF), 0.5s 단위"),
+              ModeParamSpec("IHT (Image Hold Time)", "HEX(00-0F), 0.05s 단위, 기본 02"),
+              ModeParamSpec("CHT1 (Conversion Hold1)", "HEX(00-0A), 10%×Tfc 단위"),
+              ModeParamSpec("CHT2 (Conversion Hold2)", "HEX(00-0A), 10%×Tfc 단위"),
+              ModeParamSpec("RST (Rising Time)", "HEX(00-0A), 10%×Tfc 단위"),
+              ModeParamSpec("FAT (Falling Time)", "HEX(00-0A), 10%×Tfc 단위"),
+              ModeParamSpec("LVBS (시작 밝기)", "HEX 00(L0)~FF(L255)"),
+              ModeParamSpec("LVBC (전환 밝기)", "HEX 00(L0)~FF(L255)")],
+             lambda p: [0xC4, 0xF8, 0x00, 0x05] + [int(x, 16) for x in p]),
+
+    ModeSpec(17, "DELL", "Mode 06 - 화면 영역 지우기", "Slave 0xC4 · Reg 0xF8 0x00",
+             "지정 좌표 영역의 로고/QR/패턴을 지웁니다.",
+             [ModeParamSpec("X1 (시작 X좌표)", "픽셀, 십진수"),
+              ModeParamSpec("Y1 (시작 Y좌표)", "라인, 십진수"),
+              ModeParamSpec("X2 (종료 X좌표)", "픽셀, 십진수"),
+              ModeParamSpec("Y2 (종료 Y좌표)", "라인, 십진수")],
+             lambda p: [0xC4, 0xF8, 0x00, 0x06,
+                        *_split16(int(p[0])), *_split16(int(p[1])),
+                        *_split16(int(p[2])), *_split16(int(p[3]))]),
+
+    ModeSpec(18, "DELL", "Mode 07 - 패널 정보 읽기", "Slave 0xC4 · Reg 0xF8 0x00",
+             "eSOL 버전 및 패널 해상도 정보를 읽어옵니다 (읽기 전용 - write 시퀀스에는 추가할 수 없습니다).",
+             [], None),
+
+    ModeSpec(19, "DELL", "Mode 10(0x0A) - 장치 식별", "Slave 0xC4 · Reg 0xF8 0x00",
+             "I2C_INT가 TCON에 의해 발생했는지 식별합니다 (읽기 전용 - write 시퀀스에는 추가할 수 없습니다).",
+             [], None),
+
+    ModeSpec(21, "HP", "Handshake - IOL Enable 요청", "Slave 0xC4 · Reg 0xFF 0x80 0x50",
+             "시스템 펌웨어와 TCON 간 핸드셰이크입니다 (고정 명령, 입력 항목 없음).",
+             [], lambda p: [0xC4, 0xFF, 0x80, 0x50, 0x82, 0x01, 0xC3]),
+
+    ModeSpec(22, "HP", "로고/메시지 표시", "Slave 0xC4 · Reg 0xFF 0x80 0x50",
+             "로고 이미지와 시스템 메시지를 표시합니다 (브리딩 효과 지원).",
+             [ModeParamSpec("로고 이미지 Index (XX)", "HEX 값 입력 (예: 01)"),
+              ModeParamSpec("메시지 Index (YY)",
+                            "00=메시지 없음 / 01=BIOS·FW 업데이트 / 02=설정변경 / 03=전원버튼 알림 / 04=시스템 에러")],
+             lambda p: [0xC4, 0xFF, 0x80, 0x50, 0x03, int(p[0], 16), int(p[1], 16)]),
+
+    ModeSpec(23, "HP", "기능 정지(Stop)", "Slave 0xC4 · Reg 0xFF 0x80 0x50",
+             "Instant-On-Logo 기능을 정지합니다 (고정 명령, 입력 항목 없음).",
+             [], lambda p: [0xC4, 0xFF, 0x80, 0x50, 0x81]),
+
+    ModeSpec(24, "HP", "기능 정보 읽기", "Slave 0xC4 · Reg 0xFF 0x80 0x50",
+             "버전 및 TCON 펌웨어 정보를 읽어옵니다 (읽기 전용 - write 시퀀스에는 추가할 수 없습니다).",
+             [], None),
+
+    ModeSpec(25, "HP", "로고 위치 설정", "Slave 0xC4 · Reg 0xFF 0x80 0x50",
+             "로고 표시 기본 위치 인덱스를 설정합니다.",
+             [ModeParamSpec("위치 Index (ZZ)", "0은 무효값, 1 이상 HEX 입력 (예: 01, 02)")],
+             lambda p: [0xC4, 0xFF, 0x80, 0x50, 0x09, 0x02, int(p[0], 16)]),
+
+    ModeSpec(31, "ASUS", "로고 표시", "Slave 0xC4 · Reg 0xFF 0x80 0x54",
+             "ASUS / White ROG / ProArt 로고를 표시합니다.",
+             [ModeParamSpec("로고 Index", "01=ASUS / 04=White ROG / 05=ProArt")],
+             lambda p: [0xC4, 0xFF, 0x80, 0x54, 0x02, int(p[0], 16)]),
+
+    ModeSpec(32, "ASUS", "로고 끄기(Off)", "Slave 0xC4 · Reg 0xFF 0x80 0x54",
+             "Power-On Logo 표시를 끕니다 (고정 명령, 입력 항목 없음).",
+             [], lambda p: [0xC4, 0xFF, 0x80, 0x54, 0x88]),
+]
+
+MODE_VENDORS: List[str] = ["DELL", "HP", "ASUS"]
 
 
 def bus_byte_to_addr7(bus_byte: int) -> int:
@@ -457,7 +623,6 @@ class MainWindow(QMainWindow):
         self.events: List[SeqEvent] = []
         self.total_ms = 0
         self.loop_enabled = False
-        self._param_dialog: Optional[QDialog] = None
 
         self.poll_timer = QTimer(self)
         self.poll_timer.setInterval(30)
@@ -468,9 +633,11 @@ class MainWindow(QMainWindow):
 
     # ---------------- UI 구성 ----------------
     def _build_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        root = QVBoxLayout(central)
+        self.tabs = QTabWidget()
+        self.setCentralWidget(self.tabs)
+
+        main_tab = QWidget()
+        root = QVBoxLayout(main_tab)
 
         root.addWidget(self._build_conn_panel())
 
@@ -482,14 +649,12 @@ class MainWindow(QMainWindow):
         top_split.setStretchFactor(1, 1)
         root.addWidget(top_split, 2)
 
-        bottom_split = QSplitter(Qt.Horizontal)
-        bottom_split.addWidget(self._build_param_panel())
-        bottom_split.addWidget(self._build_sequence_panel())
-        bottom_split.setSizes([420, 780])
-        root.addWidget(bottom_split, 1)
-
+        root.addWidget(self._build_timing_param_panel(), 1)
         root.addWidget(self._build_control_panel())
         root.addWidget(self._build_log_panel())
+
+        self.tabs.addTab(main_tab, "실행")
+        self.tabs.addTab(self._build_param_tab(), "EC CMD Setting")
 
     def _build_conn_panel(self) -> QGroupBox:
         box = QGroupBox("ESP32 연결 (CH341 I2C)")
@@ -553,26 +718,30 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.diagram)
         return box
 
-    def _build_param_panel(self) -> QGroupBox:
-        box = QGroupBox("타이밍 파라미터")
+    def _build_timing_param_panel(self) -> QGroupBox:
+        box = QGroupBox("타이밍 파라미터 (Ta1/Ta2/Ta/Tb/Tc/Td1/Te/Tg/Tf/T12)")
         layout = QVBoxLayout(box)
 
-        info = QLabel("Ta1/Ta2/Ta/Tb/Tc/Td1/Te/Tg/Tf/T12 및 EC CMD 설정")
-        info.setWordWrap(True)
-        layout.addWidget(info)
-
-        open_btn = QPushButton("타이밍 파라미터 편집...")
-        open_btn.clicked.connect(self._open_param_dialog)
-        layout.addWidget(open_btn)
-        layout.addStretch(1)
-
-        # 파라미터 표/EC CMD 입력 위젯은 팝업(_open_param_dialog)에서 구성한다.
         self.param_table = QTableWidget(len(self.params), 4)
         self.param_table.setHorizontalHeaderLabels(["파라미터", "Min(ms)", "Max(ms)", "설정(ms)"])
         self.param_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self._compact_table(self.param_table)
         self._fill_param_table()
+        layout.addWidget(self.param_table, 1)
 
+        apply_btn = QPushButton("적용 (시퀀스 재생성 + 그래프 갱신)")
+        apply_btn.clicked.connect(lambda: self._refresh_sequence(rebuild_diagram_only=False))
+        layout.addWidget(apply_btn)
+
+        return box
+
+    def _build_param_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        layout.addWidget(self._build_ec_builder_group())
+
+        layout.addWidget(QLabel("<b>EC CMD 리스트</b> (Start/End 트리거별로 여러 건, 행을 드래그해서 순서 변경)"))
         self.ec_table = ReorderableTableWidget(0, 3)
         self.ec_table.setHorizontalHeaderLabels(["트리거(더블클릭으로 전환)", "라벨", "Bytes(hex, 공백/콤마 구분)"])
         self.ec_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -587,8 +756,142 @@ class MainWindow(QMainWindow):
         self.ec_table.setDragDropOverwriteMode(False)
         self.ec_table.itemDoubleClicked.connect(self._on_ec_item_double_clicked)
         self._fill_ec_table(default_ec_commands())
+        layout.addWidget(self.ec_table, 1)
 
+        ec_btn_row = QHBoxLayout()
+        preset_combo = QComboBox()
+        preset_combo.addItems([p.label for p in EC_PRESETS])
+        ec_btn_row.addWidget(preset_combo, 1)
+        preset_add_btn = QPushButton("프리셋 추가")
+        preset_add_btn.clicked.connect(lambda: self._on_ec_preset_add_clicked(preset_combo))
+        ec_btn_row.addWidget(preset_add_btn)
+        add_row_btn = QPushButton("+ 빈 행 추가")
+        add_row_btn.clicked.connect(self._on_ec_add_row_clicked)
+        ec_btn_row.addWidget(add_row_btn)
+        remove_row_btn = QPushButton("- 선택 행 삭제")
+        remove_row_btn.clicked.connect(self._on_ec_remove_row_clicked)
+        ec_btn_row.addWidget(remove_row_btn)
+        layout.addLayout(ec_btn_row)
+
+        apply_btn = QPushButton("적용 (시퀀스 재생성 + 그래프 갱신)")
+        apply_btn.clicked.connect(lambda: self._refresh_sequence(rebuild_diagram_only=False))
+        layout.addWidget(apply_btn)
+
+        return tab
+
+    # ---------------- EC CMD 빌더 (KEN_POL_CMD_.xlsx 기준) ----------------
+    def _build_ec_builder_group(self) -> QGroupBox:
+        box = QGroupBox("EC CMD 빌더 (KEN_POL_CMD_.xlsx 기준 - 제조사/모드 선택 시 HEX 자동 생성)")
+        outer = QVBoxLayout(box)
+
+        top_row = QHBoxLayout()
+        top_row.addWidget(QLabel("제조사:"))
+        self.builder_vendor_combo = QComboBox()
+        self.builder_vendor_combo.addItems(MODE_VENDORS)
+        self.builder_vendor_combo.currentIndexChanged.connect(self._on_builder_vendor_changed)
+        top_row.addWidget(self.builder_vendor_combo)
+
+        top_row.addWidget(QLabel("모드:"))
+        self.builder_mode_combo = QComboBox()
+        self.builder_mode_combo.currentIndexChanged.connect(self._on_builder_mode_changed)
+        top_row.addWidget(self.builder_mode_combo, 1)
+        outer.addLayout(top_row)
+
+        self.builder_info_label = QLabel()
+        self.builder_info_label.setWordWrap(True)
+        outer.addWidget(self.builder_info_label)
+
+        self.builder_param_area = QGridLayout()
+        outer.addLayout(self.builder_param_area)
+        self.builder_param_edits: List[QLineEdit] = []
+
+        self.builder_preview_label = QLabel()
+        self.builder_preview_label.setWordWrap(True)
+        self.builder_preview_label.setStyleSheet("font-family: Consolas, monospace; color: #2c3e50;")
+        outer.addWidget(self.builder_preview_label)
+
+        bottom_row = QHBoxLayout()
+        bottom_row.addWidget(QLabel("추가할 트리거:"))
+        self.builder_trigger_combo = QComboBox()
+        self.builder_trigger_combo.addItems(["Start (Ta 경과)", "End (Tg 경과)"])
+        bottom_row.addWidget(self.builder_trigger_combo)
+        self.builder_add_btn = QPushButton("EC CMD 리스트에 추가")
+        self.builder_add_btn.clicked.connect(self._on_builder_add_clicked)
+        bottom_row.addWidget(self.builder_add_btn)
+        bottom_row.addStretch(1)
+        outer.addLayout(bottom_row)
+
+        self._on_builder_vendor_changed()
         return box
+
+    def _current_mode_spec(self) -> ModeSpec:
+        vendor = self.builder_vendor_combo.currentText()
+        modes = [m for m in MODE_SPECS if m.vendor == vendor]
+        idx = self.builder_mode_combo.currentIndex()
+        if idx < 0 or idx >= len(modes):
+            idx = 0
+        return modes[idx]
+
+    def _on_builder_vendor_changed(self):
+        vendor = self.builder_vendor_combo.currentText()
+        self.builder_mode_combo.blockSignals(True)
+        self.builder_mode_combo.clear()
+        self.builder_mode_combo.addItems([m.mode_name for m in MODE_SPECS if m.vendor == vendor])
+        self.builder_mode_combo.blockSignals(False)
+        self._on_builder_mode_changed()
+
+    def _on_builder_mode_changed(self):
+        spec = self._current_mode_spec()
+        self.builder_info_label.setText(f"{spec.i2c_info}\n{spec.description}")
+
+        while self.builder_param_area.count():
+            item = self.builder_param_area.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+        self.builder_param_edits = []
+
+        for row, param in enumerate(spec.params):
+            label = QLabel(param.label)
+            label.setStyleSheet("font-weight: 600;")
+            edit = QLineEdit()
+            edit.setPlaceholderText(param.hint)
+            edit.setToolTip(param.hint)
+            edit.textChanged.connect(self._update_builder_preview)
+            self.builder_param_area.addWidget(label, row, 0)
+            self.builder_param_area.addWidget(edit, row, 1)
+            self.builder_param_edits.append(edit)
+
+        self.builder_add_btn.setEnabled(not spec.readonly)
+        self._update_builder_preview()
+
+    def _update_builder_preview(self):
+        spec = self._current_mode_spec()
+        if spec.readonly:
+            self.builder_preview_label.setText("(읽기 전용 커맨드 - EC CMD 리스트에는 추가할 수 없습니다)")
+            return
+        values = [e.text().strip() for e in self.builder_param_edits]
+        try:
+            data = spec.builder(values)
+            hex_str = " ".join(f"{b:02X}" for b in data)
+            self.builder_preview_label.setText("생성된 HEX: " + hex_str)
+        except Exception as exc:
+            self.builder_preview_label.setText(f"입력값을 확인하세요 ({exc})")
+
+    def _on_builder_add_clicked(self):
+        spec = self._current_mode_spec()
+        if spec.readonly:
+            return
+        values = [e.text().strip() for e in self.builder_param_edits]
+        try:
+            data = spec.builder(values)
+        except Exception as exc:
+            QMessageBox.warning(self, "알림", f"입력값을 확인하세요: {exc}")
+            return
+        bytes_hex = " ".join(f"{b:02X}" for b in data)
+        trigger = "start" if self.builder_trigger_combo.currentIndex() == 0 else "end"
+        label = f"{spec.vendor} - {spec.mode_name}"
+        self._add_ec_row(EcCommand(trigger, label, bytes_hex))
 
     def _fill_param_table(self):
         self.param_table.setRowCount(len(self.params))
@@ -657,79 +960,6 @@ class MainWindow(QMainWindow):
     def _on_ec_preset_add_clicked(self, preset_combo: QComboBox):
         preset = EC_PRESETS[preset_combo.currentIndex()]
         self._add_ec_row(EcCommand(preset.trigger, preset.label, preset.bytes_hex))
-
-    def _build_param_dialog(self) -> QDialog:
-        """팝업(QDialog)은 한 번만 만들어 재사용한다. 열 때마다 새로 만들면
-        이전 QDialog가 사라지면서 그 안에 재부모(reparent)된 param_table/ec_table도
-        함께 파괴되어(C++ 부모-자식 소멸 규칙) 재오픈 시 크래시가 났었다."""
-        dlg = QDialog(self)
-        dlg.setWindowTitle("타이밍 파라미터")
-        layout = QVBoxLayout(dlg)
-
-        layout.addWidget(self.param_table)
-
-        layout.addWidget(QLabel("EC CMD (POL_Command_Reference 기준, Start/End별로 여러 건 가능)"))
-        layout.addWidget(self.ec_table)
-
-        ec_btn_row = QHBoxLayout()
-        preset_combo = QComboBox()
-        preset_combo.addItems([p.label for p in EC_PRESETS])
-        ec_btn_row.addWidget(preset_combo, 1)
-        preset_add_btn = QPushButton("프리셋 추가")
-        preset_add_btn.clicked.connect(lambda: self._on_ec_preset_add_clicked(preset_combo))
-        ec_btn_row.addWidget(preset_add_btn)
-        add_row_btn = QPushButton("+ 빈 행 추가")
-        add_row_btn.clicked.connect(self._on_ec_add_row_clicked)
-        ec_btn_row.addWidget(add_row_btn)
-        remove_row_btn = QPushButton("- 선택 행 삭제")
-        remove_row_btn.clicked.connect(self._on_ec_remove_row_clicked)
-        ec_btn_row.addWidget(remove_row_btn)
-        layout.addLayout(ec_btn_row)
-
-        btn_row = QHBoxLayout()
-        apply_btn = QPushButton("적용")
-        apply_btn.clicked.connect(lambda: self._refresh_sequence(rebuild_diagram_only=False))
-        btn_row.addWidget(apply_btn)
-        close_btn = QPushButton("닫기")
-        close_btn.clicked.connect(dlg.accept)
-        btn_row.addWidget(close_btn)
-        layout.addLayout(btn_row)
-
-        # 파라미터/EC CMD 표가 스크롤 없이 한 번에 다 보이도록 표 높이에 맞춰 다이얼로그 크기를 정한다.
-        row_h = self.param_table.verticalHeader().defaultSectionSize()
-        header_h = self.param_table.horizontalHeader().height()
-        param_h = header_h + row_h * self.param_table.rowCount() + 4
-        ec_h = header_h + row_h * max(self.ec_table.rowCount(), 4) + 4
-        self.param_table.setMinimumHeight(param_h)
-        self.ec_table.setMinimumHeight(ec_h)
-        dlg.resize(640, param_h + ec_h + 200)
-        return dlg
-
-    def _open_param_dialog(self):
-        if self._param_dialog is None:
-            self._param_dialog = self._build_param_dialog()
-
-        # 팝업이 떠 있는 동안(exec_()의 중첩 이벤트 루프)에도 poll_timer가 계속 돌면서
-        # I2C 하드웨어 read를 반복 호출하면 드라이버에 따라 크래시가 날 수 있어 잠시 멈춘다.
-        was_polling = self.poll_timer.isActive()
-        if was_polling:
-            self.poll_timer.stop()
-        try:
-            self._param_dialog.exec_()
-        finally:
-            if was_polling:
-                self.poll_timer.start()
-
-    def _build_sequence_panel(self) -> QGroupBox:
-        box = QGroupBox("이벤트 시퀀스 미리보기 (ESP32 전송용, 자동 생성)")
-        layout = QVBoxLayout(box)
-        self.seq_table = QTableWidget(0, 4)
-        self.seq_table.setHorizontalHeaderLabels(["t (ms)", "포트", "값", "설명"])
-        self.seq_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.seq_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self._compact_table(self.seq_table)
-        layout.addWidget(self.seq_table)
-        return box
 
     @staticmethod
     def _compact_table(table: QTableWidget):
@@ -814,21 +1044,6 @@ class MainWindow(QMainWindow):
         ec_commands = self._read_ec_commands_from_table()
         self.events = generate_sequence(self.params, ec_commands)
         self.total_ms = max((e.t_ms for e in self.events), default=0)
-
-        self.seq_table.setRowCount(0)
-        for e in self.events:
-            row = self.seq_table.rowCount()
-            self.seq_table.insertRow(row)
-            if e.action == "I2C_WRITE":
-                val_text = "I2C_W " + "/".join(f"0x{b:02X}" for b in e.value)
-                port_text = "I2C"
-            else:
-                val_text = str(e.value)
-                port_text = e.port
-            for col, text in enumerate([str(e.t_ms), port_text, val_text, e.desc]):
-                item = QTableWidgetItem(text)
-                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                self.seq_table.setItem(row, col, item)
 
         self.diagram.plot(self.events, self.params)
         self.progress.setValue(0)

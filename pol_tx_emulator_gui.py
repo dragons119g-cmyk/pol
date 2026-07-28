@@ -331,7 +331,10 @@ def generate_sequence(params: List[TimingParam], ec_commands: List[EcCommand]) -
     tf = find_param(params, "Tf").value_ms
     t12 = find_param(params, "T12").value_ms
 
-    events = [SeqEvent(0, "VCC", "GPIO", 1, "LCD 전원 인가 (t=0 기준)")]
+    events = [
+        SeqEvent(0, "VCC", "GPIO", 1, "LCD 전원 인가 (t=0 기준)"),
+        SeqEvent(0, "I2C_INT", "GPIO", 1, "t=0 초기값 - I2C_INT High (Ta1 동안 유지)"),
+    ]
 
     t = ta1
     events.append(SeqEvent(t, "I2C_INT", "GPIO", 0, "Ta1 경과 - I2C_INT falling"))

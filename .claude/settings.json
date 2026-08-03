@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_303A' } | Select-Object FriendlyName, Status, InstanceId)",
+      "Bash(python -c ' *)",
+      "Bash(python -c \"import PyQt5, matplotlib, serial; print\\('deps OK'\\)\")",
+      "Bash(python pol_tx_emulator_gui.py)",
+      "Bash(QT_QPA_PLATFORM=offscreen python -c ' *)",
+      "Bash(python -m py_compile pol_tx_emulator_gui.py esp32_usb_link.py)",
+      "Bash(rm -f gui_upload_log.txt)",
+      "Bash(tasklist)",
+      "Bash(rm -f bypass_log.txt)"
+    ]
+  }
+}
